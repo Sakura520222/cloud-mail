@@ -11,6 +11,7 @@
                :highlight-text="emailStore.searchParams.text"
                actionLeft="4px"
                @jump="jumpContent"
+               @refresh-success="onRefreshSuccess"
   >
   </emailScroll>
 </template>
@@ -22,10 +23,14 @@ import {useSettingStore} from "@/store/setting.js";
 import emailScroll from "@/components/email-scroll/index.vue"
 import {emailList, emailDelete, emailLatest, emailRead, emailListByFolder, emailListByTag} from "@/request/email.js";
 import {starAdd, starCancel} from "@/request/star.js";
-import {defineOptions, h, onMounted, reactive, ref, watch, computed} from "vue";
+import {defineOptions, onBeforeUnmount, onMounted, reactive, ref, watch, computed} from "vue";
 import {sleep} from "@/utils/time-utils.js";
 import router from "@/router/index.js";
 import { useRoute } from 'vue-router'
+import {
+  inboxWs,
+  isAutoRefreshEnabled,
+} from "@/websocket/client.js";
 
 defineOptions({
   name: 'email'
@@ -42,12 +47,26 @@ const params = reactive({
 
 const isFolderView = computed(() => route.name === 'email-folder')
 const isTagView = computed(() => route.name === 'email-tag')
+const existIds = new Set();
+let pullTimer = null
 
 onMounted(() => {
   emailStore.emailScroll = scroll;
-  latest()
+  // 收件箱实时：推送或重连后再拉 emailLatest，不按间隔轮询
+  inboxWs.start({
+    isEnabled: () => isAutoRefreshEnabled(settingStore.settings.autoRefresh),
+    onMessage: onWsMessage,
+    onReconnect: () => schedulePullLatest(),
+  });
 })
 
+onBeforeUnmount(() => {
+  if (pullTimer) {
+    window.clearTimeout(pullTimer)
+    pullTimer = null
+  }
+  inboxWs.stop()
+})
 
 watch(() => accountStore.currentAccountId, () => {
   scroll.value.refreshList();
@@ -71,6 +90,14 @@ watch(
   {deep: true}
 )
 
+watch(() => settingStore.settings.autoRefresh, () => {
+  inboxWs.sync()
+})
+
+function onRefreshSuccess() {
+  inboxWs.retryNow()
+}
+
 function jumpContent(email) {
   emailStore.contentData.email = emailStore.toContentEmail(email)
   emailStore.contentData.delType = 'logic'
@@ -80,66 +107,81 @@ function jumpContent(email) {
   router.push({name: 'content', params: {mailbox: 'inbox'}})
 }
 
-const existIds = new Set();
+// 推送到达：非「全部收取」时忽略其它账号的信。
+function onWsMessage(event) {
+  const allReceive = accountStore.currentAccount.allReceive
+  if (!allReceive && event?.accountId != null && Number(event.accountId) !== Number(accountStore.currentAccountId)) {
+    return
+  }
+  schedulePullLatest()
+}
 
-async function latest() {
-  while (true) {
+// 短时间多条推送合并成一次补拉。
+function schedulePullLatest() {
+  if (pullTimer) {
+    window.clearTimeout(pullTimer)
+  }
+  pullTimer = window.setTimeout(() => {
+    pullTimer = null
+    void pullLatest()
+  }, 150)
+}
 
-    let autoRefresh = settingStore.settings.autoRefresh;
-    await sleep(autoRefresh > 1 ? autoRefresh * 1000 : 3000);
+// 按当前列表最新 id 拉取之后的新邮件并插入。
+async function pullLatest() {
+  if (route.name !== 'email') {
+    return
+  }
 
-    if (route.name !== 'email') {
-      continue;
+  const searchParams = emailStore.searchParams
+  if (searchParams.text || searchParams.startDate || searchParams.endDate) {
+    return
+  }
+
+  if (scroll.value.firstLoad) {
+    return
+  }
+
+  const latestId = scroll.value.latestEmail?.emailId
+  const accountId = accountStore.currentAccountId
+  const allReceive = scroll.value.latestEmail?.allReceive
+
+  if (accountId !== scroll.value.latestEmail?.reqAccountId) {
+    return
+  }
+
+  try {
+    const list = await emailLatest(latestId, accountId, allReceive);
+
+    if (accountId !== accountStore.currentAccountId || allReceive !== accountStore.currentAccount.allReceive) {
+      return
     }
 
-    const searchParams = emailStore.searchParams
-    if (searchParams.text || searchParams.startDate || searchParams.endDate) {
-      continue
-    }
+    if (list.length > 0) {
+      emailStore.applyFullList(list)
 
-    const latestId = scroll.value.latestEmail?.emailId
+      for (let email of list) {
 
-    if (!scroll.value.firstLoad && autoRefresh > 1) {
-      try {
-        const accountId = accountStore.currentAccountId
-        const allReceive = scroll.value.latestEmail?.allReceive
-        let list = []
+        email.reqAccountId = accountId;
+        email.allReceive = allReceive;
 
-        //确保发起请求时最后一个邮件是当前账号的,或者
-        if (accountId === scroll.value.latestEmail?.reqAccountId) {
-          list = await emailLatest(latestId, accountId, allReceive);
+        if (!existIds.has(email.emailId)) {
+
+          existIds.add(email.emailId)
+          scroll.value.addItem(email)
+
+          await sleep(50)
         }
 
-        //确保请求回来后，账号没有切换，时间排序没有改变，全部邮件类型没变
-        if (accountId === accountStore.currentAccountId && allReceive === accountStore.currentAccount.allReceive) {
-          if (list.length > 0) {
-            emailStore.applyFullList(list)
-
-            for (let email of list) {
-
-              email.reqAccountId = accountId;
-              email.allReceive = allReceive;
-
-              if (!existIds.has(email.emailId)) {
-
-                existIds.add(email.emailId)
-                scroll.value.addItem(email)
-
-                await sleep(50)
-              }
-
-            }
-
-          }
-
-        }
-      } catch (e) {
-        if (e.code === 401 || e.code === 403) {
-          settingStore.settings.autoRefresh = 0;
-        }
-        console.error(e)
       }
+
     }
+  } catch (e) {
+    if (e.code === 401 || e.code === 403) {
+      settingStore.settings.autoRefresh = 1;
+      inboxWs.sync();
+    }
+    console.error(e)
   }
 }
 
